@@ -6,7 +6,7 @@
 
 A tiny ESP32-C3 reads **WiFi Channel State Information (CSI)** from your home router. When someone moves, their body disturbs the WiFi signal. The board measures that disturbance about 80–100 times a second, and your laptop turns it into a live 3D "hologram" view.
 
-Inspired by the viral [RuView](https://github.com/ruvnet/RuView) project, but built from scratch to be **small, readable and runnable on the cheapest board**.
+
 
 ---
 
