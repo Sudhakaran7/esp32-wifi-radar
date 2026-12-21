@@ -38,6 +38,15 @@ typedef struct {
 static QueueHandle_t csiQueue;
 static uint8_t routerMac[6];
 static volatile bool macReady = false;
+static volatile uint32_t csiRaw = 0;
+static volatile uint32_t csiCaptured = 0;
+static volatile uint32_t csiDropped = 0;
+static uint32_t udpRxCount = 0;
+static uint32_t lastCsiSeen = 0;
+static uint8_t  csiRearmTries = 0;
+static unsigned long lastRxMs = 0;
+static unsigned long lastCsiMs = 0;
+static unsigned long lastStatsMs = 0;
 
 WiFiUDP udp;
 IPAddress laptopIP;
@@ -45,6 +54,7 @@ bool haveLaptop = false;
 
 // Runs inside the WiFi driver task: keep it short, no networking here.
 static void csi_cb(void* ctx, wifi_csi_info_t* info) {
+  csiRaw++;
   if (!info || !info->buf || !macReady) return;
   if (memcmp(info->mac, routerMac, 6) != 0) return;  // only frames sent by the router
 
@@ -60,46 +70,20 @@ static void csi_cb(void* ctx, wifi_csi_info_t* info) {
     float a = sqrtf((float)(re * re + im * im));
     f.amp[i] = a > 255 ? 255 : (uint8_t)a;
   }
-  xQueueSend(csiQueue, &f, 0);  // drop if full, never block the WiFi task
+  if (xQueueSend(csiQueue, &f, 0) == pdTRUE) {  // drop if full, never block the WiFi task
+    csiCaptured++;
+  } else {
+    csiDropped++;
+  }
 }
 
-#define ENABLE_CSI 1  // set to 0 to test WiFi alone (debugging boot loops)
-
-void setup() {
-  Serial.begin(115200);
-  // Wait up to 5 s for Serial Monitor (C3 native USB), then run anyway,
-  // so the board also works on a phone charger with no computer attached.
-  unsigned long t0 = millis();
-  while (!Serial && millis() - t0 < 5000) delay(10);
-  delay(300);
-  Serial.println("\n[1] Booted");
-  csiQueue = xQueueCreate(64, sizeof(csi_frame_t));
-
-  WiFi.mode(WIFI_STA);
-  Serial.println("[2] WiFi STA mode on");
-
-  // List visible networks. The SSID must match EXACTLY (spaces, capitals).
-  // ESP32 only sees 2.4 GHz networks.
-  int found = WiFi.scanNetworks();
-  Serial.printf("Found %d networks:\n", found);
-  for (int i = 0; i < found; i++)
-    Serial.printf("  '%s'  ch%d  %d dBm\n", WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i));
-  WiFi.setSleep(false);  // power-save off = steady CSI stream
-  WiFi.begin(SSID, PASS);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);  // C3 SuperMini fix: full power causes resets/failed joins
-  Serial.println("[3] WiFi.begin called");
-  Serial.print("Connecting");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(300);
-    Serial.print(".");
+static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.printf("\n[WiFi] Disconnected, reason=%d\n", info.wifi_sta_disconnected.reason);
   }
-  memcpy(routerMac, WiFi.BSSID(), 6);
-  macReady = true;
-  Serial.printf("\nConnected! ESP32 IP: %s  (channel %d, RSSI %d dBm)\n",
-                WiFi.localIP().toString().c_str(), WiFi.channel(), WiFi.RSSI());
+}
 
-#if ENABLE_CSI
-  Serial.println("[4] Enabling CSI");
+static void enableCSI() {
   wifi_csi_config_t cfg = {};
   cfg.lltf_en = true;
   cfg.htltf_en = false;
@@ -117,9 +101,60 @@ void setup() {
   } else {
     Serial.println("[5] CSI enabled. Now run: python3 wifi_radar.py <this IP>");
   }
+}
+
+#define ENABLE_CSI 1     // set to 0 to test WiFi alone (debugging boot loops)
+#define SCAN_NETWORKS 1  // set to 0 for faster boot/recovery once SSID is verified
+
+void setup() {
+  Serial.begin(115200);
+  // Wait up to 5 s for Serial Monitor (C3 native USB), then run anyway,
+  // so the board also works on a phone charger with no computer attached.
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 5000) delay(10);
+  delay(300);
+  Serial.println("\n[1] Booted");
+  csiQueue = xQueueCreate(64, sizeof(csi_frame_t));
+
+  WiFi.onEvent(onWiFiEvent);
+  WiFi.mode(WIFI_STA);
+  Serial.println("[2] WiFi STA mode on");
+
+#if SCAN_NETWORKS
+  // List visible networks. The SSID must match EXACTLY (spaces, capitals).
+  // ESP32 only sees 2.4 GHz networks.
+  int found = WiFi.scanNetworks();
+  Serial.printf("Found %d networks:\n", found);
+  for (int i = 0; i < found; i++)
+    Serial.printf("  '%s'  ch%d  %d dBm\n", WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i));
+  WiFi.scanDelete();
+#endif
+  WiFi.setSleep(false);  // power-save off = steady CSI stream
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+  WiFi.begin(SSID, PASS);
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);  // C3 SuperMini fix: full power causes resets/failed joins
+#endif
+  Serial.println("[3] WiFi.begin called");
+  Serial.print("Connecting");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  memcpy(routerMac, WiFi.BSSID(), 6);
+  macReady = true;
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  Serial.printf("\nConnected! ESP32 IP: %s  (channel %d, RSSI %d dBm)\n",
+                WiFi.localIP().toString().c_str(), WiFi.channel(), WiFi.RSSI());
+
+#if ENABLE_CSI
+  Serial.println("[4] Enabling CSI");
+  enableCSI();
 #endif
 
   udp.begin(LISTEN_PORT);
+  lastStatsMs = millis();
+  lastCsiMs = millis();
 }
 
 void loop() {
@@ -127,6 +162,8 @@ void loop() {
   uint8_t tmp[32];
   while (udp.parsePacket() > 0) {
     udp.read(tmp, sizeof(tmp));
+    udpRxCount++;
+    lastRxMs = millis();
     IPAddress ip = udp.remoteIP();
     if (!haveLaptop || ip != laptopIP) {
       laptopIP = ip;
@@ -135,12 +172,47 @@ void loop() {
     }
   }
 
-  // Ship queued CSI frames to the laptop
+  // Ship up to 16 queued CSI frames per loop tick so WiFi/UDP stays responsive
   csi_frame_t f;
-  while (haveLaptop && xQueueReceive(csiQueue, &f, 0) == pdTRUE) {
+  int sent = 0;
+  while (haveLaptop && sent < 16 && xQueueReceive(csiQueue, &f, 0) == pdTRUE) {
     udp.beginPacket(laptopIP, REPLY_PORT);
     udp.write((const uint8_t*)&f, 2 + f.n);
     udp.endPacket();
+    sent++;
+  }
+
+  // Periodic health stats
+  if (millis() - lastStatsMs >= 5000) {
+    lastStatsMs = millis();
+    Serial.printf("[STAT] IP=%s RSSI=%d udp_rx=%lu csi_raw=%lu csi_rx=%lu csi_drop=%lu laptop=%s\n",
+                  WiFi.localIP().toString().c_str(),
+                  WiFi.RSSI(),
+                  (unsigned long)udpRxCount,
+                  (unsigned long)csiRaw,
+                  (unsigned long)csiCaptured,
+                  (unsigned long)csiDropped,
+                  haveLaptop ? laptopIP.toString().c_str() : "none");
+  }
+
+  // 2-stage CSI stall recovery: re-arm after 3 s, restart PHY/DMA if still stuck
+  if (csiCaptured != lastCsiSeen) {
+    lastCsiSeen = csiCaptured;
+    lastCsiMs = millis();
+    csiRearmTries = 0;
+  } else if (ENABLE_CSI && haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 3000)) {
+    csiRearmTries++;
+    if (csiRearmTries == 1) {
+      Serial.println("[WDG] CSI stalled while UDP alive, re-arming CSI...");
+      esp_wifi_set_csi(false);
+      enableCSI();
+      lastCsiMs = millis();
+    } else {
+      Serial.println("[WDG] CSI still stalled after re-arm, restarting ESP32...");
+      Serial.flush();
+      delay(50);
+      ESP.restart();
+    }
   }
 
   // Reconnect if WiFi drops
@@ -150,6 +222,7 @@ void loop() {
     while (WiFi.status() != WL_CONNECTED) delay(300);
     memcpy(routerMac, WiFi.BSSID(), 6);
     macReady = true;
+    esp_wifi_set_ps(WIFI_PS_NONE);
   }
   delay(1);
 }

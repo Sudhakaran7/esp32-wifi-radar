@@ -27,7 +27,8 @@ if len(sys.argv) < 2:
     sys.exit("Usage: python3 wifi_radar_3d.py <ESP32_IP>")
 
 ESP_IP = sys.argv[1]
-PING_PORT, CSI_PORT, WEB_PORT = 5000, 5001, 8000
+PING_PORT, CSI_PORT = 5000, 5001
+WEB_PORT = int(sys.argv[2]) if len(sys.argv) >= 3 else 8000
 RATE_HZ = 100
 WINDOW = 100       # frames per motion score (~1 s)
 CALIB_S = 10
@@ -64,6 +65,7 @@ def sender():
 def receiver():
     global rx_total
     r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    r.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     r.bind(("0.0.0.0", CSI_PORT))
     r.settimeout(0.5)
     while running:
@@ -78,7 +80,7 @@ def receiver():
             continue
         amp = np.frombuffer(data, dtype=np.uint8, count=n, offset=2).astype(np.float32)
         with lock:
-            frames.append((rssi, amp))
+            frames.append((time.time(), rssi, amp))
             rx_total += 1
 
 
@@ -100,15 +102,15 @@ def processor():
             rate_t, rate_n = now, total
 
         out = {"fps": round(fps, 1)}
-        if len(snap) < WINDOW:
+        if len(snap) < WINDOW or (now - snap[-1][0]) > 2.5:
             out.update(state="waiting")
             with pub_lock:
                 pub.update(out)
             continue
 
-        n = len(snap[-1][1])
-        snap = [f for f in snap if len(f[1]) == n][-WINDOW:]
-        A = np.stack([f[1] for f in snap])
+        n = len(snap[-1][2])
+        snap = [f for f in snap if len(f[2]) == n][-WINDOW:]
+        A = np.stack([f[2] for f in snap])
         keep = A.mean(axis=0) > 2  # drop empty guard subcarriers
         if keep.sum() < 10:
             continue
@@ -119,7 +121,7 @@ def processor():
         # per-subcarrier "disturbance" for the floor tiles (0..1)
         dev = np.clip(np.abs(B[-1] - B.mean(axis=0)) / (sd + 1e-3) / 3.0, 0, 1)
 
-        out.update(score=round(score, 2), rssi=int(snap[-1][0]), dev=[round(float(v), 2) for v in dev])
+        out.update(score=round(score, 2), rssi=int(snap[-1][1]), dev=[round(float(v), 2) for v in dev])
 
         if thr is None:
             if calib_start is None:
